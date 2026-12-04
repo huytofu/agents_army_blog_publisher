@@ -32,6 +32,8 @@ from blog_manager.constants import (
     PINTEREST_INFOGRAPHIC_FILENAME,
     POST_HTML_CONTENT_TYPE,
     POST_HTML_FILENAME,
+    POST_MARKDOWN_CONTENT_TYPE,
+    POST_MARKDOWN_FILENAME,
 )
 from blog_manager.schemas import ExpandedPost, LocalArtifact, SupportingImage
 from blog_manager.services.idea_parser import slugify
@@ -250,6 +252,18 @@ class LocalArtifactService:
             relative_key=f"blog/{slug}/{POST_HTML_FILENAME}",
             content_type=POST_HTML_CONTENT_TYPE,
             metadata={"slug": slug, "artifact_type": "html"},
+        )
+
+    def write_article_markdown(self, post: ExpandedPost) -> LocalArtifact:
+        """Render and write the agent-facing Markdown twin. No LLM call."""
+        slug = _validate_slug(post.slug)
+        output_path = self._post_dir(slug) / POST_MARKDOWN_FILENAME
+        _write_text(output_path, render_article_markdown(post))
+        return LocalArtifact(
+            local_path=str(output_path),
+            relative_key=f"blog/{slug}/{POST_MARKDOWN_FILENAME}",
+            content_type=POST_MARKDOWN_CONTENT_TYPE,
+            metadata={"slug": slug, "artifact_type": "markdown"},
         )
 
     async def create_cover_jpg(self, post: ExpandedPost) -> LocalArtifact:
@@ -602,6 +616,184 @@ def render_article_html(
 </body>
 </html>
 """
+
+
+def render_article_markdown(post: ExpandedPost) -> str:
+    """Render the Markdown twin from the expanded post."""
+    body = post.body_markdown
+    for image in post.supporting_images:
+        url = _absolute_url(f"blog/{post.slug}/{image.filename}")
+        alt = image.alt_text.replace("[", "").replace("]", "")
+        body = body.replace("{" + image.filename + "}", f"![{alt}]({url})")
+    return render_markdown_document(
+        title=post.title,
+        slug=post.slug,
+        date=post.date,
+        excerpt=post.excerpt,
+        category=post.category,
+        tags=list(post.tags),
+        body_markdown=body,
+        faq_items=list(post.faq_items),
+        citation_suggestions=list(post.citation_suggestions),
+    )
+
+
+def render_markdown_document(
+    *,
+    title: str,
+    slug: str,
+    date: str,
+    excerpt: str,
+    category: str,
+    tags: list[str],
+    body_markdown: str,
+    faq_items: list[dict[str, str]],
+    citation_suggestions: list[str],
+) -> str:
+    """Shared Markdown shape for new posts and the backfill worker."""
+    canonical = _absolute_url(f"blog/{slug}/index.html")
+    lines = [
+        "---",
+        f"title: {json.dumps(title, ensure_ascii=False)}",
+        f"slug: {json.dumps(slug, ensure_ascii=False)}",
+        f"date: {json.dumps(date, ensure_ascii=False)}",
+        f"category: {json.dumps(category, ensure_ascii=False)}",
+        "tags: " + json.dumps(list(tags), ensure_ascii=False),
+        f"canonical_url: {json.dumps(canonical, ensure_ascii=False)}",
+        f"description: {json.dumps(excerpt, ensure_ascii=False)}",
+        "---",
+        "",
+        f"# {title}",
+        "",
+        excerpt.strip(),
+        "",
+        body_markdown.strip(),
+        "",
+    ]
+    faq_lines: list[str] = []
+    for item in faq_items:
+        question = str(item.get("question") or "").strip()
+        answer = str(item.get("answer") or "").strip()
+        if question and answer:
+            faq_lines.append(f"### {question}")
+            faq_lines.append("")
+            faq_lines.append(answer)
+            faq_lines.append("")
+    if faq_lines:
+        lines.extend(["## Questions readers ask", "", *faq_lines])
+    citation_lines: list[str] = []
+    for item in citation_suggestions:
+        raw = str(item or "").strip()
+        if not raw:
+            continue
+        label, separator, url = raw.partition(" | ")
+        href = url.strip()
+        if separator and _CITATION_URL_RE.match(href):
+            citation_lines.append(f"- [{label.strip()}]({href})")
+        elif separator:
+            citation_lines.append(f"- {label.strip()}")
+        else:
+            citation_lines.append(f"- {raw}")
+    if citation_lines:
+        lines.extend(["## References worth exploring", "", *citation_lines, ""])
+    app_url, app_label = _APP_SECTION_BY_CATEGORY.get(
+        str(category or "").strip().casefold(),
+        _APP_SECTION_BY_CATEGORY["unknown"],
+    )
+    campaign = _article_campaign_slug(category)
+    content = _validate_slug(slug)
+    ios = _store_get_url(campaign=campaign, content=content, store="ios")
+    android = _store_get_url(campaign=campaign, content=content, store="android")
+    lines.extend(
+        [
+            "## In the app",
+            "",
+            f"[{app_label}]({app_url})",
+            "",
+            "Entourage Life is a self-care companion, not medical care or therapy.",
+            "",
+            f"[App Store]({ios})",
+            "",
+            f"[Google Play]({android})",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _tag_list(tags: object) -> list[str]:
+    if not isinstance(tags, list):
+        return []
+    return [str(tag) for tag in tags if str(tag).strip()]
+
+
+def render_backfill_markdown(entry: dict[str, object], article_html: str) -> str:
+    """Build a Markdown twin from a live article HTML file. No LLM call."""
+    slug = _validate_slug(str(entry.get("slug") or ""))
+    article_match = re.search(r"<article\b[^>]*>(.*)</article>", article_html, flags=re.I | re.S)
+    article = article_match.group(1) if article_match else article_html
+    article = re.sub(r'<section class="(?:article-faq|content-note|reference-list)">.*?</section>', "", article, flags=re.S)
+    faq_items = _faq_items_from_article_html(article_html)
+    return render_markdown_document(
+        title=str(entry.get("title") or "Untitled Post"),
+        slug=slug,
+        date=str(entry.get("date") or ""),
+        excerpt=str(entry.get("excerpt") or ""),
+        category=str(entry.get("category") or "Unknown"),
+        tags=_tag_list(entry.get("tags")),
+        body_markdown=_html_fragment_to_markdown(article),
+        faq_items=faq_items,
+        citation_suggestions=[],
+    )
+
+
+def _faq_items_from_article_html(html_text: str) -> list[dict[str, str]]:
+    items: list[dict[str, str]] = []
+    for match in re.finditer(
+        r'<script type="application/ld\+json">\s*(\{.*?\})\s*</script>',
+        html_text,
+        flags=re.S,
+    ):
+        try:
+            payload = json.loads(match.group(1))
+        except json.JSONDecodeError:
+            continue
+        if payload.get("@type") != "FAQPage":
+            continue
+        for entity in payload.get("mainEntity") or []:
+            question = str(entity.get("name") or "").strip()
+            answer = str((entity.get("acceptedAnswer") or {}).get("text") or "").strip()
+            if question and answer:
+                items.append({"question": question, "answer": answer})
+    return items
+
+
+def _html_fragment_to_markdown(fragment: str) -> str:
+    text = re.sub(r"<script\b[^>]*>.*?</script>", "", fragment, flags=re.I | re.S)
+    text = re.sub(r"<style\b[^>]*>.*?</style>", "", text, flags=re.I | re.S)
+    text = re.sub(r"<h1[^>]*>", "\n# ", text, flags=re.I)
+    text = re.sub(r"<h2[^>]*>", "\n## ", text, flags=re.I)
+    text = re.sub(r"<h3[^>]*>", "\n### ", text, flags=re.I)
+    text = re.sub(r"<h4[^>]*>", "\n#### ", text, flags=re.I)
+    text = re.sub(r"</h[1-4]>", "\n", text, flags=re.I)
+    text = re.sub(r"<li[^>]*>", "\n- ", text, flags=re.I)
+    text = re.sub(r"<br\s*/?>", "\n", text, flags=re.I)
+    text = re.sub(r"</p>", "\n\n", text, flags=re.I)
+    text = re.sub(r"<blockquote[^>]*>", "\n> ", text, flags=re.I)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = html.unescape(text)
+    kept: list[str] = []
+    blank = False
+    for line in text.splitlines():
+        cleaned = re.sub(r"[ \t]+", " ", line).strip()
+        if not cleaned:
+            if kept and not blank:
+                kept.append("")
+            blank = True
+            continue
+        blank = False
+        kept.append(cleaned)
+    return "\n".join(kept).strip()
 
 
 def markdown_to_html(

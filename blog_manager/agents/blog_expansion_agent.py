@@ -16,7 +16,7 @@ from blog_manager.schemas import (
     ExpandedPost,
     SupportingImage,
 )
-from blog_manager.services.idea_parser import slugify
+from blog_manager.services.idea_parser import idea_note_from_frontmatter, slugify
 from blog_manager.services.llm_client import BlogLlmClient
 
 logger = logging.getLogger(__name__)
@@ -127,6 +127,7 @@ CONTENT RESPONSIBILITIES:
 - Limit the post length to between 800 words and 1000 words. 
 
 IMPORTANT INSTRUCTIONS:
+- If `Per-idea author instructions` are provided, treat them as high-priority instructions for this specific article. Follow them faithfully and let them override default stylistic preferences when they conflict, while still obeying the JSON output schema and safety boundaries.
 - Keep `seo_title` concise and search-friendly at 40 to 50 characters.
 - Keep `seo_description` compelling and accurate at 120 to 150 characters.
 - Provide a high-level `image_prompt` describing the desired cover mood and subject.
@@ -234,12 +235,14 @@ class BlogExpansionAgent:
         post: ExpandedPost,
         *,
         revision_instruction: str,
+        idea_note: str = "",
     ) -> BlogAgentResult:
         """Revise the current expanded post using supervisor instructions."""
         messages = self._build_messages(
             _build_revision_user_prompt(
                 post,
                 revision_instruction=revision_instruction,
+                idea_note=idea_note,
             )
         )
         raw_response = await self.llm_client.chat_completion(messages)
@@ -293,26 +296,46 @@ Follow all system, safety, SEO, image, and JSON schema instructions first.
 """
 
 
+def _idea_note_prompt(idea_note: str) -> str:
+    return (
+        "## Per-idea author instructions (MUST FOLLOW)\n"
+        "These instructions apply specifically to this article and take priority over "
+        "default stylistic preferences when they conflict, "
+        "while still obeying the JSON output schema and safety boundaries:\n"
+        f"{idea_note}"
+    )
+
+
 def _build_expansion_user_prompt(
     idea: BlogIdea,
     style_profile: BlogStyleProfile,
 ) -> str:
-    frontmatter = json.dumps(idea.frontmatter, indent=2, ensure_ascii=False)
-    style_notes = _style_profile_prompt(style_profile)
-    return f"""{style_notes}
-
-## Frontmatter
-{frontmatter}
-
-## Rough content
-{idea.body.strip()}
-"""
+    idea_note = idea_note_from_frontmatter(idea.frontmatter.get("note"))
+    frontmatter_metadata = {
+        key: value
+        for key, value in idea.frontmatter.items()
+        if key != "note"
+    }
+    frontmatter = json.dumps(
+        frontmatter_metadata,
+        indent=2,
+        ensure_ascii=False,
+        default=str,
+    )
+    style_notes = _style_profile_prompt(style_profile).strip()
+    sections = [style_notes]
+    if idea_note:
+        sections.append(_idea_note_prompt(idea_note))
+    sections.append(f"## Frontmatter\n{frontmatter}")
+    sections.append(f"## Rough content\n{idea.body.strip()}")
+    return "\n\n".join(sections) + "\n"
 
 
 def _build_revision_user_prompt(
     post: ExpandedPost,
     *,
     revision_instruction: str,
+    idea_note: str = "",
 ) -> str:
     post_payload = {
         "title": post.title,
@@ -338,15 +361,23 @@ def _build_revision_user_prompt(
         "citation_suggestions": post.citation_suggestions,
         "safety_notes": post.safety_notes,
     }
-    return f"""## Current expanded post
-{json.dumps(post_payload, indent=2, ensure_ascii=False)}
-
-## Revision instruction
-{revision_instruction.strip()}
-
-Preserve the current article's voice, structure, and opening style.
-Change direction only if the revision instruction explicitly asks for it.
-"""
+    sections = [
+        f"## Current expanded post\n{json.dumps(post_payload, indent=2, ensure_ascii=False)}",
+    ]
+    cleaned_note = idea_note.strip()
+    if cleaned_note:
+        sections.append(_idea_note_prompt(cleaned_note))
+    sections.append(
+        f"## Revision instruction\n{revision_instruction.strip()}\n\n"
+        "Preserve the current article's voice, structure, and opening style.\n"
+        "Change direction only if the revision instruction explicitly asks for it."
+        + (
+            "\nContinue honoring the per-idea author instructions unless the revision instruction explicitly overrides them."
+            if cleaned_note
+            else ""
+        )
+    )
+    return "\n\n".join(sections) + "\n"
 
 
 def _parse_llm_json(raw: str) -> dict[str, Any]:

@@ -74,6 +74,19 @@ def related_slugs_from_frontmatter(value: Any) -> list[str]:
     return slugs
 
 
+def idea_note_from_frontmatter(value: Any) -> str:
+    """Read optional per-idea author instructions from idea frontmatter.
+
+    Accepts a string or a YAML list of strings. Blank entries are dropped.
+    """
+    if value is None:
+        return ""
+    if isinstance(value, list):
+        items = [str(item).strip() for item in value if str(item).strip()]
+        return "\n".join(f"- {item}" for item in items)
+    return str(value).strip()
+
+
 def slugify(value: str, *, fallback: str = "blog-post") -> str:
     """Create a URL-safe slug from a title or hint."""
     normalized = unicodedata.normalize("NFKD", value)
@@ -172,7 +185,13 @@ def _render_scalar(value: Any) -> str:
     if value is None:
         return ""
     text = str(value)
-    if not text or any(token in text for token in [":", "#", "\n", '"']):
-        escaped = text.replace('"', '\\"')
+    if not text or any(token in text for token in [":", "#", "\n", "\r", '"']):
+        escaped = (
+            text.replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("\r\n", "\\n")
+            .replace("\r", "\\n")
+            .replace("\n", "\\n")
+        )
         return f'"{escaped}"'
     return text

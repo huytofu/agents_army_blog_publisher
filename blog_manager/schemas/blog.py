@@ -38,9 +38,10 @@ class FeedEntry:
     supportingImages: list[dict[str, str]] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
     category: str = "Unknown"
+    markdownPath: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "slug": self.slug,
             "title": self.title,
             "date": self.date,
@@ -51,6 +52,9 @@ class FeedEntry:
             "tags": self.tags,
             "category": self.category,
         }
+        if self.markdownPath:
+            payload["markdownPath"] = self.markdownPath
+        return payload
 
 
 @dataclass(frozen=True)
@@ -103,6 +107,7 @@ class ExpandedPost:
             ],
             tags=self.tags,
             category=self.category,
+            markdownPath=f"blog/{self.slug}/index.md",
         )
 
 
@@ -197,5 +202,7 @@ class BlogGraphState:
     infographic_artifact: LocalArtifact | None = None
     infographic_error: str = ""
     infographic_attempted: bool = False
+    markdown_artifact: LocalArtifact | None = None
+    markdown_error: str = ""
     publish_ready: bool = False
     errors: list[str] = field(default_factory=list)

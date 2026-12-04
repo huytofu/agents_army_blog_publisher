@@ -142,6 +142,7 @@ class S3BlogStore:
         self.write_robots_txt()
         self.write_weekly_highlight(normalized)
         self.write_blog_index(normalized)
+        self.write_llms_txt(normalized)
 
     def write_rss_feed(self, entries: Iterable[dict[str, Any]]) -> None:
         """Upload RSS XML derived from normalized `blog/posts.json` metadata."""
@@ -189,6 +190,34 @@ class S3BlogStore:
             updated_html,
             content_type=POST_HTML_CONTENT_TYPE,
             cache_control=_FEED_CACHE_CONTROL,
+        )
+
+    def write_llms_txt(self, entries: Iterable[dict[str, Any]]) -> None:
+        """Replace the blog list inside llms.txt. Missing file or markers are non-fatal."""
+        key = str(self.config.get("LLMS_KEY") or "llms.txt").lstrip("/")
+        try:
+            current = self.read_text(key)
+        except Exception as exc:
+            if _is_s3_not_found(exc) or isinstance(exc, KeyError):
+                logger.warning("llms.txt %s is missing; skipping blog-list rewrite.", key)
+                return
+            raise
+        normalized = _sort_feed([dict(item) for item in entries])
+        limit = int(self.config.get("LLMS_MAX_POSTS") or 50)
+        updated = _replace_marked_block(
+            current,
+            _BLOG_POSTS_START,
+            _BLOG_POSTS_END,
+            _render_llms_blog_block(normalized[:limit], self.config),
+        )
+        if updated is None:
+            logger.warning("llms.txt %s has no blog-posts markers; skipping blog-list rewrite.", key)
+            return
+        self.put_text(
+            key,
+            updated,
+            content_type="text/plain; charset=utf-8",
+            cache_control=_SHORT_LIVED_CACHE_CONTROL,
         )
 
     def write_weekly_highlight(self, entries: Iterable[dict[str, Any]]) -> None:
@@ -280,7 +309,7 @@ def _artifact_cache_control(content_type: str) -> str | None:
     Other artifact types are left unset.
     """
     media_type = content_type.split(";", 1)[0].strip().lower()
-    if media_type == "text/html":
+    if media_type in {"text/html", "text/markdown"}:
         return _SHORT_LIVED_CACHE_CONTROL
     if media_type.startswith("image/"):
         return _LONG_LIVED_IMAGE_CACHE_CONTROL
@@ -394,6 +423,32 @@ def _render_blog_index_links(entries: list[dict[str, Any]]) -> str:
         items.append(f'    <li><a href="{escape(href)}">{escape(title)}</a></li>')
     body = "\n".join(items)
     return f"\n  <ul>\n{body}\n  </ul>\n  "
+
+
+def _md_link_text(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+
+
+def _render_llms_blog_block(entries: list[dict[str, Any]], config: dict[str, Any]) -> str:
+    site_url = _site_url(config)
+    lines: list[str] = []
+    for entry in entries:
+        slug = str(entry.get("slug") or "").strip()
+        if not slug:
+            continue
+        title = _md_link_text(str(entry.get("title") or "Untitled Post"))
+        excerpt = " ".join(str(entry.get("excerpt") or "").split())
+        html_path = str(entry.get("contentPath") or f"blog/{slug}/index.html")
+        html_url = _absolute_url(html_path, site_url)
+        markdown_path = str(entry.get("markdownPath") or "").strip()
+        if markdown_path:
+            markdown_url = _absolute_url(markdown_path, site_url)
+            lines.append(f"- [{title}]({markdown_url}) ([HTML]({html_url})): {excerpt}")
+        else:
+            lines.append(f"- [{title}]({html_url}): {excerpt}")
+    if not lines:
+        return "\n"
+    return "\n" + "\n".join(lines) + "\n"
 
 
 def _sort_feed(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:

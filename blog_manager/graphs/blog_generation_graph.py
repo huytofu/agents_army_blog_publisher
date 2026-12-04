@@ -35,7 +35,10 @@ from blog_manager.schemas import (
     ImageArtifactState,
     LocalArtifact,
 )
-from blog_manager.services.idea_parser import related_slugs_from_frontmatter
+from blog_manager.services.idea_parser import (
+    idea_note_from_frontmatter,
+    related_slugs_from_frontmatter,
+)
 from blog_manager.services.local_artifact_service import (
     LocalArtifactService,
     infographic_canvas_size,
@@ -120,9 +123,17 @@ class BlogGenerationWorkflow:
             revision_instruction = state.main_decision.content_revision_instruction
         if not revision_instruction:
             return _append_error(state, "Cannot revise content without revision instructions.")
+        idea_note = idea_note_from_frontmatter(
+            None if state.idea is None else state.idea.frontmatter.get("note")
+        )
+        revise_kwargs: dict[str, Any] = {
+            "revision_instruction": revision_instruction,
+        }
+        if idea_note:
+            revise_kwargs["idea_note"] = idea_note
         result = await self.expansion_agent.revise_content(
             state.expanded_post,
-            revision_instruction=revision_instruction,
+            **revise_kwargs,
         )
         return replace(
             state,
@@ -200,6 +211,17 @@ class BlogGenerationWorkflow:
             existing_error=infographic_result.error,
         )
 
+        markdown_artifact = None
+        markdown_error = ""
+        feed_entry = state.feed_entry
+        try:
+            markdown_artifact = self.artifact_service.write_article_markdown(state.expanded_post)
+        except Exception as exc:
+            markdown_error = f"Markdown twin generation failed: {exc}"
+            logger.warning(markdown_error)
+            if feed_entry is not None:
+                feed_entry = replace(feed_entry, markdownPath="")
+
         return replace(
             state,
             html_artifact=html_result.artifact,
@@ -210,6 +232,9 @@ class BlogGenerationWorkflow:
             infographic_artifact=infographic_result.artifact,
             infographic_error=infographic_error,
             infographic_attempted=True,
+            markdown_artifact=markdown_artifact,
+            markdown_error=markdown_error,
+            feed_entry=feed_entry,
             artifact_round=state.artifact_round + 1,
             errors=[*state.errors, *html_result.errors, *image_result.errors],
         )
@@ -383,6 +408,20 @@ class BlogGenerationWorkflow:
         self.s3_store.upload_local_artifact(state.html_artifact)
         for artifact in state.image_artifacts:
             self.s3_store.upload_local_artifact(artifact)
+        if state.markdown_artifact is not None:
+            try:
+                self.s3_store.upload_local_artifact(state.markdown_artifact)
+            except Exception as exc:
+                message = f"Markdown twin upload failed: {exc}"
+                logger.warning(message)
+                feed_entry = state.feed_entry
+                if feed_entry is not None:
+                    feed_entry = replace(feed_entry, markdownPath="")
+                state = replace(
+                    state,
+                    markdown_error=state.markdown_error or message,
+                    feed_entry=feed_entry,
+                )
         if state.infographic_artifact is None:
             return state
         try:

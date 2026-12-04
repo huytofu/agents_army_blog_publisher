@@ -23,8 +23,8 @@ ROLE:
 ORCHESTRATION RESPONSIBILITIES:
 - You are the only agent-level orchestrator. BlogExpansionAgent writes/expands/revises content; HTML/Image subagents create local artifacts.
 - At MainAgentThink, inspect the idea and decide whether to start content expansion or fail.
-- At MainAgentReviewContent, inspect the expanded post, safety notes, excerpt, and image brief. Decide whether to revise content, generate artifacts, or fail.
-- At FinalizeSubagentsPlan, inspect the expanded post and default subagent plan. Return finalized HTML/Image subagent instructions for subsequent artifact generation, or fail.
+- At MainAgentReviewContent, inspect the expanded post, `idea_frontmatter` (including any `title_hint`, `category` or per-idea `note`), safety notes, excerpt, and image brief. Decide whether to revise content, generate artifacts, or fail.
+- At FinalizeSubagentsPlan, inspect the expanded post, `idea_frontmatter` (including any per-idea `note`), and default subagent plan. Return finalized HTML/Image subagent instructions for subsequent artifact generation (forwarding any relevant guidance from `idea_frontmatter`), or fail.
 - At MainAgentReviewArtifacts, inspect local artifact descriptors and validation errors. Decide whether to retry artifact generation, publish, or fail.
 - Use `content_revision_instruction` only when choosing `revise_content`; make it specific enough for BlogExpansionAgent to revise content.
 - Use `artifact_retry_instruction` only when choosing `retry_artifacts`; make it specific enough for the graph/subagents to address the artifact issue.
@@ -125,10 +125,12 @@ def build_think_observation(state: BlogGraphState) -> str:
 
 
 def build_content_review_observation(state: BlogGraphState) -> str:
+    idea = state.idea
     post = state.expanded_post
     return _json_observation(
         "MainAgentReviewContent",
         {
+            "idea_frontmatter": idea.frontmatter if idea else {},
             "expanded_post": _post_payload(post),
             "main_round": state.main_round,
             "errors": state.errors,
@@ -157,10 +159,12 @@ def build_finalize_subagents_observation(
     state: BlogGraphState,
     default_plan: list[AgentInvocation],
 ) -> str:
+    idea = state.idea
     post = state.expanded_post
     return _json_observation(
         "FinalizeSubagentsPlan",
         {
+            "idea_frontmatter": idea.frontmatter if idea else {},
             "expanded_post": _post_payload(post),
             "default_subagent_plan": [item.__dict__ for item in default_plan],
             "main_round": state.main_round,
@@ -237,7 +241,7 @@ def _json_observation(node_name: str, payload: dict[str, Any]) -> str:
     return (
         f"## Node\n{node_name}\n\n"
         "## Observation JSON\n"
-        f"{json.dumps(payload, indent=2, ensure_ascii=False)}"
+        f"{json.dumps(payload, indent=2, ensure_ascii=False, default=str)}"
     )
 
 
