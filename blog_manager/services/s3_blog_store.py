@@ -21,6 +21,7 @@ from blog_manager.constants import (
     ROBOTS_TXT_CONTENT_TYPE,
     RSS_XML_CONTENT_TYPE,
     SITEMAP_XML_CONTENT_TYPE,
+    migrate_blog_category,
 )
 from blog_manager.schemas import BlogIdea, FeedEntry, LocalArtifact
 from blog_manager.services.idea_parser import (
@@ -112,7 +113,7 @@ class S3BlogStore:
         parsed = json.loads(raw_feed)
         if not isinstance(parsed, list):
             raise BlogStoreError("Blog posts feed must be a JSON array.")
-        return [dict(item) for item in parsed if isinstance(item, dict)]
+        return [_with_canonical_category(dict(item)) for item in parsed if isinstance(item, dict)]
 
     def append_feed_entry(self, entry: FeedEntry | dict[str, Any]) -> list[dict[str, Any]]:
         """Append one metadata entry to `posts.json`, deduping by slug."""
@@ -129,7 +130,7 @@ class S3BlogStore:
 
     def write_posts_feed(self, entries: Iterable[dict[str, Any]]) -> None:
         """Upload the normalized `blog/posts.json` feed."""
-        normalized = _sort_feed([dict(item) for item in entries])
+        normalized = _sort_feed([_with_canonical_category(dict(item)) for item in entries])
         payload = json.dumps(normalized, indent=2, ensure_ascii=False) + "\n"
         self.put_text(
             self.feed_key,
@@ -513,6 +514,12 @@ Allow: /
 
 Sitemap: {sitemap_url}
 """
+
+
+def _with_canonical_category(entry: dict[str, Any]) -> dict[str, Any]:
+    if "category" in entry:
+        entry["category"] = migrate_blog_category(entry.get("category"))
+    return entry
 
 
 def _rss_item(entry: dict[str, Any], site_url: str) -> str:

@@ -10,6 +10,7 @@ from datetime import date
 from typing import Any, NamedTuple
 
 from blog_manager.config import EXPANSION_LLM_CONFIG
+from blog_manager.constants import canonical_blog_category
 from blog_manager.schemas import (
     BlogAgentResult,
     BlogIdea,
@@ -21,17 +22,6 @@ from blog_manager.services.llm_client import BlogLlmClient
 
 logger = logging.getLogger(__name__)
 
-BLOG_CATEGORIES = [
-    "Purpose",
-    "Stoicism",
-    "Relationships",
-    "Finance",
-    "Productivity",
-    "Habits",
-    "Inner Work",
-    "Philosophy",
-    "Unknown",
-]
 DEFAULT_CATEGORY = "Unknown"
 SEARCH_INTENTS = [
     "informational",
@@ -133,7 +123,7 @@ IMPORTANT INSTRUCTIONS:
 - Provide a high-level `image_prompt` describing the desired cover mood and subject.
 - Add 3 to 4 supporting image placeholders as full-line JPEG markers like `{image_001.jpg}` in `body_markdown`.
 - For every supporting image placeholder, add one matching `supporting_images` item with filename, prompt, and alt_text.
-- Choose one `category` for topical authority from: Purpose|Stoicism|Relationships|Productivity|Habits|Inner Work|Finance|Philosophy|Unknown. Prefer `Inner Work` or `Habits` when the idea is about emotional healing, subconscious patterns, mindfulness, or habit formation. Use another category only when the idea is clearly about that other topic.
+- Choose one `category` for topical authority from: Purpose|Stoicism|Relationships|Discipline|Inner Work|Meditation|Finance|Philosophy|Unknown. Prefer `Inner Work` when the idea is about emotional healing, subconscious patterns, or mindfulness. Prefer `Discipline` when the idea is about habit formation, routines, consistency, or sustainable productivity. Prefer `Meditation` when the idea is about meditation practice, guided sessions, or learning to meditate. Use another category only when the idea is clearly about that other topic. Do not use `Productivity` or `Habits`; those topics are `Discipline`.
 - Pick one long-tail `primary_keyword`.
 a) Use the primary keyword naturally in the opening paragraph, `seo_title`, and `seo_description`.
 b) Add 2 to 4 related short keywords to `tags` to help readers search for relevant articles.
@@ -168,7 +158,7 @@ Return ONLY valid JSON with exactly these top-level fields:
     }
   ],
   "tags": ["short keyword"],
-  "category": "Purpose|Stoicism|Relationships|Productivity|Habits|Inner Work|Finance|Philosophy|Unknown",
+  "category": "Purpose|Stoicism|Relationships|Discipline|Inner Work|Meditation|Finance|Philosophy|Unknown",
   "seo_title": "string",
   "seo_description": "string",
   "primary_keyword": "long-tail keyword string",
@@ -522,10 +512,7 @@ def _tags_from_payload(value: Any, legacy_secondary_keywords: Any = None) -> lis
 
 
 def _category_from_payload(value: Any) -> str:
-    category = str(value or "").strip()
-    if category in BLOG_CATEGORIES:
-        return category
-    return DEFAULT_CATEGORY
+    return canonical_blog_category(value, default=DEFAULT_CATEGORY)
 
 
 def _search_intent_from_payload(value: Any) -> str:
