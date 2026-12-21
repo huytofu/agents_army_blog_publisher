@@ -281,8 +281,18 @@ class BlogGenerationWorkflow:
 
     async def run_image_subgraph(self, state: ImageArtifactState) -> ImageArtifactState:
         max_retries = int(self.config["SUBAGENT_MAX_RETRIES"])
+        attempt_limit = max_retries + 1
         current = state
+        slug = current.expanded_post.slug
         while current.retry_count <= max_retries:
+            attempt = current.retry_count + 1
+            logger.info(
+                "Image artifact attempt slug=%s attempt=%s/%s prior_errors=%s",
+                slug,
+                attempt,
+                attempt_limit,
+                current.errors,
+            )
             try:
                 artifact_result = await self.image_agent.create_image_artifact(
                     current.expanded_post,
@@ -300,7 +310,21 @@ class BlogGenerationWorkflow:
                     current.expanded_post,
                 )
                 if not errors:
+                    logger.info(
+                        "Image artifacts ready slug=%s attempt=%s/%s count=%s",
+                        slug,
+                        attempt,
+                        attempt_limit,
+                        len(artifacts),
+                    )
                     return replace(current, artifacts=artifacts, errors=[])
+                logger.warning(
+                    "Image artifact validation failed slug=%s attempt=%s/%s errors=%s",
+                    slug,
+                    attempt,
+                    attempt_limit,
+                    errors,
+                )
                 current = replace(
                     current,
                     artifacts=artifacts,
@@ -308,11 +332,24 @@ class BlogGenerationWorkflow:
                     errors=errors,
                 )
             except Exception as exc:
+                logger.exception(
+                    "Image artifact generation failed slug=%s attempt=%s/%s error=%s",
+                    slug,
+                    attempt,
+                    attempt_limit,
+                    exc,
+                )
                 current = replace(
                     current,
                     retry_count=current.retry_count + 1,
                     errors=[f"Image artifact generation failed: {exc}"],
                 )
+        logger.error(
+            "Image artifact generation exhausted retries slug=%s attempts=%s errors=%s",
+            slug,
+            current.retry_count,
+            current.errors,
+        )
         return current
 
     def _include_pinterest_in_article(
@@ -336,7 +373,11 @@ class BlogGenerationWorkflow:
             )
         except Exception as exc:
             message = f"Pinterest infographic layout insert failed: {exc}"
-            logger.warning(message)
+            logger.exception(
+                "Pinterest infographic layout insert failed path=%s error=%s",
+                html_artifact.local_path,
+                exc,
+            )
             return existing_error or message
         return existing_error
 
@@ -349,14 +390,26 @@ class BlogGenerationWorkflow:
                 error=state.infographic_error,
             )
         if state.expanded_post is None:
+            logger.error("Pinterest infographic generation skipped: expanded content is missing.")
             return _InfographicOutcome(error="Cannot generate infographic without expanded content.")
+        slug = state.expanded_post.slug
+        logger.info("Pinterest infographic generation starting slug=%s", slug)
         try:
             artifact = await self.infographic_agent.create_infographic(state.expanded_post)
-            return _InfographicOutcome(artifact=artifact)
         except Exception as exc:
             message = f"Pinterest infographic generation failed: {exc}"
-            logger.warning(message)
+            logger.exception(
+                "Pinterest infographic generation failed slug=%s error=%s",
+                slug,
+                exc,
+            )
             return _InfographicOutcome(error=message)
+        logger.info(
+            "Pinterest infographic ready slug=%s key=%s",
+            slug,
+            artifact.relative_key,
+        )
+        return _InfographicOutcome(artifact=artifact)
 
     async def main_review_artifacts(self, state: BlogGraphState) -> BlogGraphState:
         decision = await self.pipeline_agent.review_artifacts(state)
@@ -428,7 +481,13 @@ class BlogGenerationWorkflow:
             self.s3_store.upload_local_artifact(state.infographic_artifact)
         except Exception as exc:
             message = f"Pinterest infographic upload failed: {exc}"
-            logger.warning(message)
+            slug = "" if state.expanded_post is None else state.expanded_post.slug
+            logger.exception(
+                "Pinterest infographic upload failed slug=%s key=%s error=%s",
+                slug,
+                state.infographic_artifact.relative_key,
+                exc,
+            )
             return replace(state, infographic_error=state.infographic_error or message)
         return state
 

@@ -133,7 +133,14 @@ class LocalArtifactError(RuntimeError):
 class ImageProvider(Protocol):
     """Provider interface for generating JPEG bytes from a prompt."""
 
-    async def generate_jpeg(self, *, prompt: str, width: int, height: int) -> bytes:
+    async def generate_jpeg(
+        self,
+        *,
+        prompt: str,
+        width: int,
+        height: int,
+        label: str = "image",
+    ) -> bytes:
         ...
 
 
@@ -147,7 +154,14 @@ class ConfiguredImageProvider:
     def __init__(self, config: dict | None = None):
         self.config = config or IMAGE_CONFIG
 
-    async def generate_jpeg(self, *, prompt: str, width: int, height: int) -> bytes:
+    async def generate_jpeg(
+        self,
+        *,
+        prompt: str,
+        width: int,
+        height: int,
+        label: str = "image",
+    ) -> bytes:
         provider = str(self.config.get("PROVIDER") or "").strip().lower()
         if provider == "placeholder":
             return _default_image_bytes()
@@ -157,12 +171,20 @@ class ConfiguredImageProvider:
                 prompt=prompt,
                 width=width,
                 height=height,
+                label=label,
             )
         raise LocalArtifactError(
             "BLOG_IMAGE_PROVIDER is not configured with an implemented image provider."
         )
 
-    def _generate_together_image(self, *, prompt: str, width: int, height: int) -> bytes:
+    def _generate_together_image(
+        self,
+        *,
+        prompt: str,
+        width: int,
+        height: int,
+        label: str = "image",
+    ) -> bytes:
         if Together is None:
             raise LocalArtifactError("together is required for BLOG_IMAGE_PROVIDER=together.")
         model = str(self.config.get("MODEL") or "").strip()
@@ -171,39 +193,129 @@ class ConfiguredImageProvider:
 
         api_key = str(self.config.get("API_KEY") or "").strip()
         client = Together(api_key=api_key) if api_key else Together()
+        requested_width, requested_height = width, height
         width, height = _fit_together_image_size(width, height)
+        prompt_preview = _truncate_log_detail(prompt or "", 500)
+        logger.info(
+            "Together image request label=%s model=%s size=%sx%s requested=%sx%s prompt_chars=%s prompt=%s",
+            label,
+            model,
+            width,
+            height,
+            requested_width,
+            requested_height,
+            len(prompt or ""),
+            prompt_preview,
+        )
         try:
-            response = client.images.generate(
+            response = self._request_together_image(
+                client,
                 prompt=prompt,
                 model=model,
                 width=width,
                 height=height,
-                response_format="base64",
+                label=label,
             )
-        except TypeError:
-            try:
-                response = client.images.generate(
-                    prompt=prompt,
-                    model=model,
-                    width=width,
-                    height=height,
-                )
-            except TypeError:
-                response = client.images.generate(prompt=prompt, model=model)
+        except Exception as exc:
+            logger.error(
+                "Together image generation failed label=%s model=%s size=%sx%s requested=%sx%s prompt=%s %s",
+                label,
+                model,
+                width,
+                height,
+                requested_width,
+                requested_height,
+                prompt_preview,
+                _format_image_provider_exception(exc),
+            )
+            raise
         data_item = _first_response_item(response)
 
         image_bytes = _image_bytes_from_b64(data_item)
         if image_bytes:
+            logger.info(
+                "Together image generated label=%s model=%s size=%sx%s bytes=%s",
+                label,
+                model,
+                width,
+                height,
+                len(image_bytes),
+            )
             return image_bytes
 
-        image_bytes = self._image_bytes_from_url(data_item)
+        image_bytes = self._image_bytes_from_url(data_item, label=label, model=model)
         if image_bytes:
+            logger.info(
+                "Together image downloaded from URL label=%s model=%s size=%sx%s bytes=%s",
+                label,
+                model,
+                width,
+                height,
+                len(image_bytes),
+            )
             return image_bytes
 
-        logger.warning("Together image response did not include usable b64_json or url; using default image.")
+        logger.error(
+            "Together image response did not include usable b64_json or url "
+            "label=%s model=%s size=%sx%s item_fields=%s; using default image.",
+            label,
+            model,
+            width,
+            height,
+            _response_item_fields(data_item),
+        )
         return _default_image_bytes()
 
-    def _image_bytes_from_url(self, data_item: object | None) -> bytes:
+    def _request_together_image(
+        self,
+        client: object,
+        *,
+        prompt: str,
+        model: str,
+        width: int,
+        height: int,
+        label: str,
+    ) -> object:
+        """Call Together images.generate, dropping unsupported keyword arguments."""
+        attempts = (
+            {
+                "prompt": prompt,
+                "model": model,
+                "width": width,
+                "height": height,
+                "response_format": "base64",
+            },
+            {
+                "prompt": prompt,
+                "model": model,
+                "width": width,
+                "height": height,
+            },
+            {"prompt": prompt, "model": model},
+        )
+        images = getattr(client, "images")
+        for index, kwargs in enumerate(attempts):
+            try:
+                return images.generate(**kwargs)
+            except TypeError as exc:
+                logger.warning(
+                    "Together image API rejected parameters label=%s model=%s keys=%s error=%s",
+                    label,
+                    model,
+                    ",".join(kwargs),
+                    exc,
+                )
+                if index == len(attempts) - 1:
+                    raise
+        raise LocalArtifactError("Together image generation did not attempt a request.")
+
+    def _image_bytes_from_url(
+        self,
+        data_item: object | None,
+        *,
+        label: str = "image",
+        model: str = "",
+    ) -> bytes:
         url = str(getattr(data_item, "url", "") or "").strip()
         if not url:
             return b""
@@ -216,7 +328,13 @@ class ConfiguredImageProvider:
             with urlopen(request, timeout=timeout) as response:
                 return response.read()
         except Exception as exc:
-            logger.warning("Together image URL download failed: %s", exc)
+            logger.error(
+                "Together image URL download failed label=%s model=%s timeout_sec=%s %s",
+                label,
+                model,
+                timeout,
+                _format_image_provider_exception(exc),
+            )
             return b""
 
 
@@ -270,10 +388,18 @@ class LocalArtifactService:
         """Generate and write a local JPEG cover image under the post slug."""
         slug = _validate_slug(post.slug)
         output_path = self._post_dir(slug) / COVER_IMAGE_FILENAME
+        logger.info(
+            "Generating cover image slug=%s size=%sx%s prompt_chars=%s",
+            slug,
+            IMAGE_CONFIG["COVER_WIDTH"],
+            IMAGE_CONFIG["COVER_HEIGHT"],
+            len(post.image_prompt or ""),
+        )
         image_bytes = await self.image_provider.generate_jpeg(
             prompt=post.image_prompt,
             width=IMAGE_CONFIG["COVER_WIDTH"],
             height=IMAGE_CONFIG["COVER_HEIGHT"],
+            label=f"cover:{slug}",
         )
         _validate_jpeg(image_bytes)
         _write_bytes(output_path, image_bytes)
@@ -293,10 +419,19 @@ class LocalArtifactService:
         slug = _validate_slug(post.slug)
         filename = _validate_supporting_image_filename(supporting_image.filename)
         output_path = self._post_dir(slug) / filename
+        logger.info(
+            "Generating supporting image slug=%s filename=%s size=%sx%s prompt_chars=%s",
+            slug,
+            filename,
+            IMAGE_CONFIG["SUPPORTING_WIDTH"],
+            IMAGE_CONFIG["SUPPORTING_HEIGHT"],
+            len(supporting_image.prompt or ""),
+        )
         image_bytes = await self.image_provider.generate_jpeg(
             prompt=supporting_image.prompt,
             width=IMAGE_CONFIG["SUPPORTING_WIDTH"],
             height=IMAGE_CONFIG["SUPPORTING_HEIGHT"],
+            label=f"supporting:{slug}/{filename}",
         )
         _validate_jpeg(image_bytes)
         _write_bytes(output_path, image_bytes)
@@ -323,10 +458,18 @@ class LocalArtifactService:
         """Generate one local Pinterest infographic JPEG. Does not affect cover images."""
         slug = _validate_slug(post.slug)
         output_path = self._post_dir(slug) / PINTEREST_INFOGRAPHIC_FILENAME
+        logger.info(
+            "Generating infographic image slug=%s size=%sx%s prompt_chars=%s",
+            slug,
+            width,
+            height,
+            len(prompt or ""),
+        )
         image_bytes = await self.infographic_image_provider.generate_jpeg(
             prompt=prompt,
             width=width,
             height=height,
+            label=f"infographic:{slug}",
         )
         jpeg_bytes = _coerce_jpeg(image_bytes)
         _write_bytes(output_path, jpeg_bytes)
@@ -1561,6 +1704,51 @@ def _first_response_item(response: object) -> object | None:
         return data[0]
     except (IndexError, TypeError):
         return None
+
+
+def _format_image_provider_exception(exc: BaseException) -> str:
+    """Flatten provider exception fields that CloudWatch otherwise never prints."""
+    details = [f"type={type(exc).__name__}"]
+    message = str(exc).strip()
+    if message:
+        details.append(f"message={_truncate_log_detail(message)}")
+    for attr in ("status_code", "code", "request_id", "param"):
+        value = getattr(exc, attr, None)
+        if value not in (None, ""):
+            details.append(f"{attr}={value}")
+    body = getattr(exc, "body", None)
+    if body is not None:
+        details.append(f"body={_truncate_log_detail(repr(body))}")
+    response = getattr(exc, "response", None)
+    status_code = getattr(response, "status_code", None)
+    if status_code is not None:
+        details.append(f"response_status={status_code}")
+    response_text = getattr(response, "text", None)
+    if response_text:
+        details.append(f"response_text={_truncate_log_detail(str(response_text))}")
+    return " ".join(details)
+
+
+def _response_item_fields(data_item: object | None) -> str:
+    if data_item is None:
+        return "none"
+    try:
+        names = vars(data_item)
+    except TypeError:
+        names = {}
+    fields = sorted(name for name in names if not name.startswith("_"))
+    if not fields:
+        fields = sorted(
+            name for name in ("b64_json", "url") if getattr(data_item, name, None) not in (None, "")
+        )
+    return ",".join(fields) or type(data_item).__name__
+
+
+def _truncate_log_detail(value: str, limit: int = 1000) -> str:
+    text = " ".join(value.split())
+    if len(text) <= limit:
+        return text
+    return f"{text[:limit]}..."
 
 
 def _image_bytes_from_b64(data_item: object | None) -> bytes:

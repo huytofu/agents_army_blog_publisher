@@ -80,15 +80,35 @@ class InfographicAgent:
 
     async def create_infographic(self, post: ExpandedPost) -> LocalArtifact:
         """Compile one graphic prompt, then render one Pinterest JPEG."""
-        raw = await self.llm_client.chat_completion(
-            [
-                {"role": "system", "content": INFOGRAPHIC_SUBAGENT_PROMPT},
-                {"role": "user", "content": _build_user_prompt(post)},
-            ]
-        )
-        spec = _spec_from_response(raw)
+        logger.info("Pinterest infographic spec request slug=%s", post.slug)
+        raw = ""
+        try:
+            raw = await self.llm_client.chat_completion(
+                [
+                    {"role": "system", "content": INFOGRAPHIC_SUBAGENT_PROMPT},
+                    {"role": "user", "content": _build_user_prompt(post)},
+                ]
+            )
+            spec = _spec_from_response(raw)
+        except Exception as exc:
+            logger.error(
+                "Pinterest infographic spec failed slug=%s error=%s response=%s",
+                post.slug,
+                exc,
+                _truncate_log(raw),
+            )
+            raise
         shape, width, height = _choose_infographic_canvas()
         prompt = _render_prompt(spec, shape=shape, width=width, height=height)
+        logger.info(
+            "Pinterest infographic rendering slug=%s diagram=%s canvas=%s size=%sx%s prompt_chars=%s",
+            post.slug,
+            spec.diagram_type,
+            shape,
+            width,
+            height,
+            len(prompt),
+        )
         artifact = await self.artifact_service.create_pinterest_jpg(
             post,
             prompt=prompt,
@@ -106,6 +126,13 @@ class InfographicAgent:
             }
         )
         return artifact
+
+
+def _truncate_log(value: str, limit: int = 500) -> str:
+    text = " ".join((value or "").split())
+    if len(text) <= limit:
+        return text
+    return f"{text[:limit]}..."
 
 
 def _build_user_prompt(post: ExpandedPost) -> str:
