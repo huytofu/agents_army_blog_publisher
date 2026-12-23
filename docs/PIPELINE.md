@@ -278,5 +278,5 @@ Lambda uses `/tmp/blog-work` for local HTML and image artifacts. `blog_manager/a
 ## Current Limitations
 
 - HTML and image branches are retryable workflow methods, not independently compiled nested `StateGraph`s.
-- Real image provider integration is still configurable/future work. `BLOG_IMAGE_PROVIDER=placeholder` exists for local plumbing.
+- Cover images use HuggingFace Inference Providers with `Qwen/Qwen-Image`. Pinterest infographics use `ideogram-ai/ideogram-4-fp8`. `BLOG_IMAGE_PROVIDER=placeholder` exists for local plumbing.
 - End-to-end tests with mocked S3, LLM, and image providers are still pending.

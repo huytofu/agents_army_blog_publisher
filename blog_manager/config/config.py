@@ -202,32 +202,39 @@ FAQ_LLM_CONFIG = {
 }
 
 IMAGE_CONFIG = {
-    "PROVIDER": os.getenv("BLOG_IMAGE_PROVIDER", ""),
+    "PROVIDER": os.getenv("BLOG_IMAGE_PROVIDER", "huggingface"),
     "API_KEY": os.getenv("BLOG_IMAGE_API_KEY", ""),
-    "MODEL": os.getenv("BLOG_IMAGE_MODEL", ""),
-    # Display/layout sizes. Together calls are scaled in local_artifact_service
-    # so width * height stays inside [921600, 16777216]. 1200x630 is 756000 px.
-    "COVER_WIDTH": _int_env("BLOG_IMAGE_COVER_WIDTH", 1440),
-    "COVER_HEIGHT": _int_env("BLOG_IMAGE_COVER_HEIGHT", 720),
-    "SUPPORTING_WIDTH": _int_env("BLOG_IMAGE_SUPPORTING_WIDTH", 960),
-    "SUPPORTING_HEIGHT": _int_env("BLOG_IMAGE_SUPPORTING_HEIGHT", 960),
+    "HF_PROVIDER": os.getenv("BLOG_IMAGE_HF_PROVIDER", "auto"),
+    "MODEL": os.getenv("BLOG_IMAGE_MODEL", "Qwen/Qwen-Image"),
+    # Qwen-Image training sizes. 1664x928 is 16:9; 1328x1328 is 1:1.
+    "COVER_WIDTH": _int_env("BLOG_IMAGE_COVER_WIDTH", 1664),
+    "COVER_HEIGHT": _int_env("BLOG_IMAGE_COVER_HEIGHT", 928),
+    "SUPPORTING_WIDTH": _int_env("BLOG_IMAGE_SUPPORTING_WIDTH", 1328),
+    "SUPPORTING_HEIGHT": _int_env("BLOG_IMAGE_SUPPORTING_HEIGHT", 1328),
     "TIMEOUT_SEC": _int_env("BLOG_IMAGE_TIMEOUT_SEC", 120),
 }
 
 INFOGRAPHIC_IMAGE_CONFIG = {
-    "PROVIDER": os.getenv("BLOG_INFOGRAPHIC_IMAGE_PROVIDER", os.getenv("BLOG_IMAGE_PROVIDER", "")),
+    "PROVIDER": os.getenv(
+        "BLOG_INFOGRAPHIC_IMAGE_PROVIDER",
+        os.getenv("BLOG_IMAGE_PROVIDER", "huggingface"),
+    ),
     "API_KEY": os.getenv("BLOG_INFOGRAPHIC_IMAGE_API_KEY", os.getenv("BLOG_IMAGE_API_KEY", "")),
-    "MODEL": os.getenv("BLOG_INFOGRAPHIC_IMAGE_MODEL", "ideogram/ideogram-4.0"),
-    # Ideogram 4.0 sizes. 1664x2496 is 2:3; 2048x2048 is the supported square.
-    # Both are divisible by 16 and inside Together's pixel range.
+    "HF_PROVIDER": os.getenv(
+        "BLOG_INFOGRAPHIC_IMAGE_HF_PROVIDER",
+        os.getenv("BLOG_IMAGE_HF_PROVIDER", "auto"),
+    ),
+    "MODEL": os.getenv("BLOG_INFOGRAPHIC_IMAGE_MODEL", "ideogram-ai/ideogram-4-fp8"),
+    # Ideogram 4 sizes. Sides must be multiples of 16 between 256 and 2048.
+    # 1024x1536 is 2:3; 2048x2048 is the highest-quality square.
     "rectangular": {
         "WIDTH": _int_env(
             "BLOG_INFOGRAPHIC_RECTANGULAR_WIDTH",
-            _int_env("BLOG_INFOGRAPHIC_WIDTH", 1664),
+            _int_env("BLOG_INFOGRAPHIC_WIDTH", 1024),
         ),
         "HEIGHT": _int_env(
             "BLOG_INFOGRAPHIC_RECTANGULAR_HEIGHT",
-            _int_env("BLOG_INFOGRAPHIC_HEIGHT", 2496),
+            _int_env("BLOG_INFOGRAPHIC_HEIGHT", 1536),
         ),
     },
     "squared": {
@@ -315,4 +322,4 @@ def get_together_token() -> str:
 
 
 def get_image_api_key() -> str:
-    return IMAGE_CONFIG["API_KEY"]
+    return IMAGE_CONFIG["API_KEY"] or get_hf_token()

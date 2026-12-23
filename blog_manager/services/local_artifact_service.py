@@ -9,21 +9,21 @@ from __future__ import annotations
 import base64
 import html
 import asyncio
+import io
 import json
 import logging
-import math
 import re
 import shutil
 from pathlib import Path
 from typing import Protocol
 from urllib.parse import quote, urlencode, urljoin
-from urllib.request import Request, urlopen
 
 from blog_manager.config import (
     BLOG_API_CONFIG,
     BLOG_STORAGE_CONFIG,
     IMAGE_CONFIG,
     INFOGRAPHIC_IMAGE_CONFIG,
+    get_hf_token,
 )
 from blog_manager.constants import (
     COVER_IMAGE_CONTENT_TYPE,
@@ -39,18 +39,24 @@ from blog_manager.schemas import ExpandedPost, LocalArtifact, SupportingImage
 from blog_manager.services.idea_parser import slugify
 
 try:
-    from together import Together  # type: ignore[import-not-found]
+    from huggingface_hub import InferenceClient  # type: ignore[import-not-found]
 except Exception:  # pragma: no cover - optional until image provider is enabled
-    Together = None
+    InferenceClient = None
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_BLOG_API_BASE_URL = "https://461utcww9c.execute-api.ap-southeast-1.amazonaws.com"
 
-# Together Seedream rejects width * height outside this inclusive range.
-_TOGETHER_MIN_PIXELS = 921_600
-_TOGETHER_MAX_PIXELS = 16_777_216
-_TOGETHER_DIMENSION_STEP = 16
+# Qwen-Image training resolutions. Other sizes are mapped to the nearest ratio.
+_QWEN_IMAGE_SIZES = (
+    (1328, 1328),  # 1:1
+    (1664, 928),  # 16:9
+    (928, 1664),  # 9:16
+    (1472, 1104),  # 4:3
+    (1104, 1472),  # 3:4
+    (1584, 1056),  # 3:2
+    (1056, 1584),  # 2:3
+)
 
 _PLACEHOLDER_JPEG_BASE64 = (
     "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////"
@@ -63,67 +69,72 @@ _PLACEHOLDER_JPEG_BASE64 = (
 )
 
 
-def _fit_together_image_size(width: int, height: int) -> tuple[int, int]:
-    """Scale image dimensions into Together Seedream's allowed pixel range.
-
-    The API requires ``921600 <= width * height <= 16777216``. Blog defaults
-    such as 1200x630 (756000 px) and 630x630 (396900 px) are below that floor,
-    and retrying the same request cannot succeed.
-    """
+def _fit_qwen_image_size(width: int, height: int) -> tuple[int, int]:
+    """Map a requested canvas onto a Qwen-Image training resolution."""
     width = max(int(width), 1)
     height = max(int(height), 1)
-    pixels = width * height
-    if (
-        _TOGETHER_MIN_PIXELS <= pixels <= _TOGETHER_MAX_PIXELS
-        and width % _TOGETHER_DIMENSION_STEP == 0
-        and height % _TOGETHER_DIMENSION_STEP == 0
-    ):
+    if (width, height) in _QWEN_IMAGE_SIZES:
         return width, height
 
-    if pixels < _TOGETHER_MIN_PIXELS:
-        scale = math.sqrt(_TOGETHER_MIN_PIXELS / pixels)
-    elif pixels > _TOGETHER_MAX_PIXELS:
-        scale = math.sqrt(_TOGETHER_MAX_PIXELS / pixels)
-    else:
-        scale = 1.0
-
-    fitted_width = _ceil_to_step(width * scale, _TOGETHER_DIMENSION_STEP)
-    fitted_height = _ceil_to_step(height * scale, _TOGETHER_DIMENSION_STEP)
-    for _ in range(10_000):
-        fitted_pixels = fitted_width * fitted_height
-        if _TOGETHER_MIN_PIXELS <= fitted_pixels <= _TOGETHER_MAX_PIXELS:
-            if (fitted_width, fitted_height) != (width, height):
-                logger.info(
-                    "Adjusted Together image size from %sx%s (%s px) to %sx%s (%s px).",
-                    width,
-                    height,
-                    pixels,
-                    fitted_width,
-                    fitted_height,
-                    fitted_pixels,
-                )
-            return fitted_width, fitted_height
-        if fitted_pixels > _TOGETHER_MAX_PIXELS:
-            if fitted_width >= fitted_height and fitted_width > _TOGETHER_DIMENSION_STEP:
-                fitted_width -= _TOGETHER_DIMENSION_STEP
-            elif fitted_height > _TOGETHER_DIMENSION_STEP:
-                fitted_height -= _TOGETHER_DIMENSION_STEP
-            else:
-                break
-        elif fitted_width / width <= fitted_height / height:
-            fitted_width += _TOGETHER_DIMENSION_STEP
-        else:
-            fitted_height += _TOGETHER_DIMENSION_STEP
-
-    raise LocalArtifactError(
-        "Could not fit image dimensions "
-        f"{width}x{height} into Together's pixel range "
-        f"[{_TOGETHER_MIN_PIXELS}, {_TOGETHER_MAX_PIXELS}]."
+    target_ratio = width / height
+    fitted_width, fitted_height = min(
+        _QWEN_IMAGE_SIZES,
+        key=lambda size: abs((size[0] / size[1]) - target_ratio),
     )
+    logger.info(
+        "Adjusted Qwen image size from %sx%s to %sx%s.",
+        width,
+        height,
+        fitted_width,
+        fitted_height,
+    )
+    return fitted_width, fitted_height
 
 
-def _ceil_to_step(value: float, step: int) -> int:
-    return max(step, math.ceil(value / step) * step)
+_IDEOGRAM_MIN_SIDE = 256
+_IDEOGRAM_MAX_SIDE = 2048
+_IDEOGRAM_DIMENSION_STEP = 16
+_IDEOGRAM_MAX_ASPECT = 6.0
+
+
+def _fit_ideogram_image_size(width: int, height: int) -> tuple[int, int]:
+    """Clamp a canvas to Ideogram 4 limits: multiples of 16, 256-2048, aspect <= 6:1."""
+    width = max(int(width), 1)
+    height = max(int(height), 1)
+    scale = min(1.0, _IDEOGRAM_MAX_SIDE / width, _IDEOGRAM_MAX_SIDE / height)
+    if width * scale < _IDEOGRAM_MIN_SIDE or height * scale < _IDEOGRAM_MIN_SIDE:
+        scale = max(_IDEOGRAM_MIN_SIDE / width, _IDEOGRAM_MIN_SIDE / height)
+        scale = min(scale, _IDEOGRAM_MAX_SIDE / width, _IDEOGRAM_MAX_SIDE / height)
+
+    fitted_width = _round_to_ideogram_step(width * scale)
+    fitted_height = _round_to_ideogram_step(height * scale)
+    if fitted_width / fitted_height > _IDEOGRAM_MAX_ASPECT:
+        fitted_width = _round_to_ideogram_step(fitted_height * _IDEOGRAM_MAX_ASPECT)
+    elif fitted_height / fitted_width > _IDEOGRAM_MAX_ASPECT:
+        fitted_height = _round_to_ideogram_step(fitted_width * _IDEOGRAM_MAX_ASPECT)
+
+    fitted_width = min(max(fitted_width, _IDEOGRAM_MIN_SIDE), _IDEOGRAM_MAX_SIDE)
+    fitted_height = min(max(fitted_height, _IDEOGRAM_MIN_SIDE), _IDEOGRAM_MAX_SIDE)
+    if (fitted_width, fitted_height) != (width, height):
+        logger.info(
+            "Adjusted Ideogram image size from %sx%s to %sx%s.",
+            width,
+            height,
+            fitted_width,
+            fitted_height,
+        )
+    return fitted_width, fitted_height
+
+
+def _round_to_ideogram_step(value: float) -> int:
+    stepped = int(round(value / _IDEOGRAM_DIMENSION_STEP) * _IDEOGRAM_DIMENSION_STEP)
+    return max(_IDEOGRAM_DIMENSION_STEP, stepped)
+
+
+def _fit_image_size_for_model(model: str, width: int, height: int) -> tuple[int, int]:
+    if "ideogram" in model.lower():
+        return _fit_ideogram_image_size(width, height)
+    return _fit_qwen_image_size(width, height)
 
 
 class LocalArtifactError(RuntimeError):
@@ -147,8 +158,8 @@ class ImageProvider(Protocol):
 class ConfiguredImageProvider:
     """Configurable image provider wrapper.
 
-    `BLOG_IMAGE_PROVIDER=together` uses Together's image API. `placeholder`
-    returns a tiny valid JPEG for dry-run plumbing.
+    `BLOG_IMAGE_PROVIDER=huggingface` uses HuggingFace Inference Providers.
+    `placeholder` returns a tiny valid JPEG for dry-run plumbing.
     """
 
     def __init__(self, config: dict | None = None):
@@ -165,9 +176,9 @@ class ConfiguredImageProvider:
         provider = str(self.config.get("PROVIDER") or "").strip().lower()
         if provider == "placeholder":
             return _default_image_bytes()
-        if provider == "together":
+        if provider == "huggingface":
             return await asyncio.to_thread(
-                self._generate_together_image,
+                self._generate_huggingface_image,
                 prompt=prompt,
                 width=width,
                 height=height,
@@ -177,7 +188,7 @@ class ConfiguredImageProvider:
             "BLOG_IMAGE_PROVIDER is not configured with an implemented image provider."
         )
 
-    def _generate_together_image(
+    def _generate_huggingface_image(
         self,
         *,
         prompt: str,
@@ -185,21 +196,30 @@ class ConfiguredImageProvider:
         height: int,
         label: str = "image",
     ) -> bytes:
-        if Together is None:
-            raise LocalArtifactError("together is required for BLOG_IMAGE_PROVIDER=together.")
+        if InferenceClient is None:
+            raise LocalArtifactError(
+                "huggingface_hub is required for BLOG_IMAGE_PROVIDER=huggingface."
+            )
         model = str(self.config.get("MODEL") or "").strip()
         if not model:
-            raise LocalArtifactError("BLOG_IMAGE_MODEL is required for Together image generation.")
+            raise LocalArtifactError("BLOG_IMAGE_MODEL is required for HuggingFace image generation.")
 
-        api_key = str(self.config.get("API_KEY") or "").strip()
-        client = Together(api_key=api_key) if api_key else Together()
+        api_key = str(self.config.get("API_KEY") or "").strip() or get_hf_token()
+        if not api_key:
+            raise LocalArtifactError(
+                "BLOG_IMAGE_API_KEY or BLOG_HUGGINGFACE_API_KEY is required for HuggingFace image generation."
+            )
+
+        hf_provider = str(self.config.get("HF_PROVIDER") or "auto").strip() or "auto"
+        timeout = int(self.config.get("TIMEOUT_SEC") or IMAGE_CONFIG["TIMEOUT_SEC"])
         requested_width, requested_height = width, height
-        width, height = _fit_together_image_size(width, height)
+        width, height = _fit_image_size_for_model(model, width, height)
         prompt_preview = _truncate_log_detail(prompt or "", 500)
         logger.info(
-            "Together image request label=%s model=%s size=%sx%s requested=%sx%s prompt_chars=%s prompt=%s",
+            "HuggingFace image request label=%s model=%s provider=%s size=%sx%s requested=%sx%s prompt_chars=%s prompt=%s",
             label,
             model,
+            hf_provider,
             width,
             height,
             requested_width,
@@ -207,20 +227,25 @@ class ConfiguredImageProvider:
             len(prompt or ""),
             prompt_preview,
         )
+        client = InferenceClient(
+            provider=hf_provider,
+            api_key=api_key,
+            timeout=timeout,
+        )
         try:
-            response = self._request_together_image(
-                client,
-                prompt=prompt,
+            image = client.text_to_image(
+                prompt,
                 model=model,
                 width=width,
                 height=height,
-                label=label,
             )
+            image_bytes = _image_to_jpeg_bytes(image)
         except Exception as exc:
             logger.error(
-                "Together image generation failed label=%s model=%s size=%sx%s requested=%sx%s prompt=%s %s",
+                "HuggingFace image generation failed label=%s model=%s provider=%s size=%sx%s requested=%sx%s prompt=%s %s",
                 label,
                 model,
+                hf_provider,
                 width,
                 height,
                 requested_width,
@@ -229,113 +254,21 @@ class ConfiguredImageProvider:
                 _format_image_provider_exception(exc),
             )
             raise
-        data_item = _first_response_item(response)
+        finally:
+            close = getattr(client, "close", None)
+            if callable(close):
+                close()
 
-        image_bytes = _image_bytes_from_b64(data_item)
-        if image_bytes:
-            logger.info(
-                "Together image generated label=%s model=%s size=%sx%s bytes=%s",
-                label,
-                model,
-                width,
-                height,
-                len(image_bytes),
-            )
-            return image_bytes
-
-        image_bytes = self._image_bytes_from_url(data_item, label=label, model=model)
-        if image_bytes:
-            logger.info(
-                "Together image downloaded from URL label=%s model=%s size=%sx%s bytes=%s",
-                label,
-                model,
-                width,
-                height,
-                len(image_bytes),
-            )
-            return image_bytes
-
-        logger.error(
-            "Together image response did not include usable b64_json or url "
-            "label=%s model=%s size=%sx%s item_fields=%s; using default image.",
+        logger.info(
+            "HuggingFace image generated label=%s model=%s provider=%s size=%sx%s bytes=%s",
             label,
             model,
+            hf_provider,
             width,
             height,
-            _response_item_fields(data_item),
+            len(image_bytes),
         )
-        return _default_image_bytes()
-
-    def _request_together_image(
-        self,
-        client: object,
-        *,
-        prompt: str,
-        model: str,
-        width: int,
-        height: int,
-        label: str,
-    ) -> object:
-        """Call Together images.generate, dropping unsupported keyword arguments."""
-        attempts = (
-            {
-                "prompt": prompt,
-                "model": model,
-                "width": width,
-                "height": height,
-                "response_format": "base64",
-            },
-            {
-                "prompt": prompt,
-                "model": model,
-                "width": width,
-                "height": height,
-            },
-            {"prompt": prompt, "model": model},
-        )
-        images = getattr(client, "images")
-        for index, kwargs in enumerate(attempts):
-            try:
-                return images.generate(**kwargs)
-            except TypeError as exc:
-                logger.warning(
-                    "Together image API rejected parameters label=%s model=%s keys=%s error=%s",
-                    label,
-                    model,
-                    ",".join(kwargs),
-                    exc,
-                )
-                if index == len(attempts) - 1:
-                    raise
-        raise LocalArtifactError("Together image generation did not attempt a request.")
-
-    def _image_bytes_from_url(
-        self,
-        data_item: object | None,
-        *,
-        label: str = "image",
-        model: str = "",
-    ) -> bytes:
-        url = str(getattr(data_item, "url", "") or "").strip()
-        if not url:
-            return b""
-        timeout = int(self.config.get("TIMEOUT_SEC") or IMAGE_CONFIG["TIMEOUT_SEC"])
-        request = Request(
-            url,
-            headers={"User-Agent": "entourage-blog-publisher/1.0"},
-        )
-        try:
-            with urlopen(request, timeout=timeout) as response:
-                return response.read()
-        except Exception as exc:
-            logger.error(
-                "Together image URL download failed label=%s model=%s timeout_sec=%s %s",
-                label,
-                model,
-                timeout,
-                _format_image_provider_exception(exc),
-            )
-            return b""
+        return image_bytes
 
 
 class LocalArtifactService:
@@ -458,6 +391,8 @@ class LocalArtifactService:
         """Generate one local Pinterest infographic JPEG. Does not affect cover images."""
         slug = _validate_slug(post.slug)
         output_path = self._post_dir(slug) / PINTEREST_INFOGRAPHIC_FILENAME
+        model = str(INFOGRAPHIC_IMAGE_CONFIG.get("MODEL") or "")
+        width, height = _fit_image_size_for_model(model, width, height)
         logger.info(
             "Generating infographic image slug=%s size=%sx%s prompt_chars=%s",
             slug,
@@ -1696,16 +1631,6 @@ def _rss_feed_url() -> str:
     return _absolute_url(str(BLOG_STORAGE_CONFIG.get("RSS_KEY") or "blog/rss.xml"))
 
 
-def _first_response_item(response: object) -> object | None:
-    data = getattr(response, "data", None)
-    if not data:
-        return None
-    try:
-        return data[0]
-    except (IndexError, TypeError):
-        return None
-
-
 def _format_image_provider_exception(exc: BaseException) -> str:
     """Flatten provider exception fields that CloudWatch otherwise never prints."""
     details = [f"type={type(exc).__name__}"]
@@ -1729,21 +1654,6 @@ def _format_image_provider_exception(exc: BaseException) -> str:
     return " ".join(details)
 
 
-def _response_item_fields(data_item: object | None) -> str:
-    if data_item is None:
-        return "none"
-    try:
-        names = vars(data_item)
-    except TypeError:
-        names = {}
-    fields = sorted(name for name in names if not name.startswith("_"))
-    if not fields:
-        fields = sorted(
-            name for name in ("b64_json", "url") if getattr(data_item, name, None) not in (None, "")
-        )
-    return ",".join(fields) or type(data_item).__name__
-
-
 def _truncate_log_detail(value: str, limit: int = 1000) -> str:
     text = " ".join(value.split())
     if len(text) <= limit:
@@ -1751,15 +1661,22 @@ def _truncate_log_detail(value: str, limit: int = 1000) -> str:
     return f"{text[:limit]}..."
 
 
-def _image_bytes_from_b64(data_item: object | None) -> bytes:
-    encoded = str(getattr(data_item, "b64_json", "") or "").strip()
-    if not encoded:
-        return b""
-    try:
-        return base64.b64decode(encoded)
-    except Exception as exc:
-        logger.warning("Together image b64_json decode failed: %s", exc)
-        return b""
+def _image_to_jpeg_bytes(image: object) -> bytes:
+    """Convert a HuggingFace PIL image, or raw image bytes, into JPEG."""
+    if isinstance(image, (bytes, bytearray)):
+        return _coerce_jpeg(bytes(image))
+
+    save = getattr(image, "save", None)
+    convert = getattr(image, "convert", None)
+    if not callable(save) or not callable(convert):
+        raise LocalArtifactError("HuggingFace image provider did not return an image.")
+
+    rgb = convert("RGB")
+    buffer = io.BytesIO()
+    rgb.save(buffer, format="JPEG", quality=90)
+    jpeg_bytes = buffer.getvalue()
+    _validate_jpeg(jpeg_bytes)
+    return jpeg_bytes
 
 
 def _default_image_bytes() -> bytes:
