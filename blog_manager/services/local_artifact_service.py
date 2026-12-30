@@ -15,7 +15,7 @@ import logging
 import re
 import shutil
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol, cast
 from urllib.parse import quote, urlencode, urljoin
 
 from blog_manager.config import (
@@ -228,7 +228,9 @@ class ConfiguredImageProvider:
             prompt_preview,
         )
         client = InferenceClient(
-            provider=hf_provider,
+            # Config supplies a runtime provider name; huggingface_hub types this
+            # argument as a closed Literal union of known providers plus "auto".
+            provider=cast(Any, hf_provider),
             api_key=api_key,
             timeout=timeout,
         )
@@ -932,16 +934,16 @@ def markdown_to_html(
             flush_list()
             footnotes.append((footnote_match.group(1), footnote_match.group(2)))
             continue
-        placeholder_match = re.fullmatch(r"\{(image_\d{3}\.jpg)\}", line)
-        if placeholder_match and placeholder_match.group(1) in supporting_image_by_filename:
+        supporting_filename = _supporting_image_filename(line)
+        if supporting_filename and supporting_filename in supporting_image_by_filename:
             flush_list()
-            image = supporting_image_by_filename[placeholder_match.group(1)]
-            filename = html.escape(image.filename)
-            alt_text = html.escape(image.alt_text)
+            image = supporting_image_by_filename[supporting_filename]
             blocks.append(
-                '<figure class="supporting-figure">'
-                f'<img class="supporting-image" src="{filename}" width="{supporting_width}" height="{supporting_height}" alt="{alt_text}">'
-                "</figure>"
+                _supporting_figure_html(
+                    image,
+                    width=supporting_width,
+                    height=supporting_height,
+                )
             )
             continue
         if callout_match := re.fullmatch(r":::callout(?:\s+(.+))?", line):
@@ -993,6 +995,37 @@ def _parse_list_item(line: str) -> tuple[str, str] | None:
     return None
 
 
+def _supporting_image_filename(line: str) -> str | None:
+    """Return a supporting JPEG name from a placeholder, Markdown image, or img tag."""
+    placeholder_match = re.fullmatch(r"\{(image_\d{3}\.jpg)\}", line)
+    if placeholder_match:
+        return placeholder_match.group(1)
+    markdown_match = re.fullmatch(
+        r"!\[[^\]]*\]\((?:https?://[^)\s]+/)?(image_\d{3}\.jpg)\)",
+        line,
+    )
+    if markdown_match:
+        return markdown_match.group(1)
+    raw_match = re.fullmatch(
+        r'<img\b[^>]*\bsrc="(image_\d{3}\.jpg)"[^>]*>',
+        line,
+        flags=re.I,
+    )
+    if raw_match:
+        return raw_match.group(1)
+    return None
+
+
+def _supporting_figure_html(image: SupportingImage, *, width: int, height: int) -> str:
+    filename = html.escape(image.filename)
+    alt_text = html.escape(image.alt_text)
+    return (
+        '<figure class="supporting-figure">'
+        f'<img class="supporting-image" src="{filename}" width="{width}" height="{height}" alt="{alt_text}">'
+        "</figure>"
+    )
+
+
 def _inline_markdown(value: str) -> str:
     escaped = html.escape(value)
     escaped = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", escaped)
@@ -1005,6 +1038,11 @@ def _inline_markdown(value: str) -> str:
     escaped = re.sub(
         r"\[\^([A-Za-z0-9_-]+)\]",
         lambda match: _render_footnote_reference(match.group(1)),
+        escaped,
+    )
+    escaped = re.sub(
+        r"\[([^\]]+)\]\((https?://[^)\s]+)\)",
+        lambda match: f'<a href="{match.group(2)}">{match.group(1)}</a>',
         escaped,
     )
     return escaped
@@ -1666,12 +1704,12 @@ def _image_to_jpeg_bytes(image: object) -> bytes:
     if isinstance(image, (bytes, bytearray)):
         return _coerce_jpeg(bytes(image))
 
-    save = getattr(image, "save", None)
-    convert = getattr(image, "convert", None)
-    if not callable(save) or not callable(convert):
+    from PIL import Image
+
+    if not isinstance(image, Image.Image):
         raise LocalArtifactError("HuggingFace image provider did not return an image.")
 
-    rgb = convert("RGB")
+    rgb = image.convert("RGB")
     buffer = io.BytesIO()
     rgb.save(buffer, format="JPEG", quality=90)
     jpeg_bytes = buffer.getvalue()
